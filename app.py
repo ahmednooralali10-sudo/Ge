@@ -1,158 +1,256 @@
-# -*- coding: utf-8 -*-
+import hashlib
+import hmac
+import json
 import os
-import threading
-from typing import Dict, Any
+import random
+import string
+import time
+from datetime import datetime
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-import uvicorn
+from flask import Flask, jsonify, request
+import requests
+import urllib3
 
-from generator_core import AccountGenerator, now_str
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-app = FastAPI(
-    title="JXE Guest Generator API",
-    version="1.0.0",
-    description="Render-ready API for generating guest accounts via POST."
-)
+app = Flask(__name__)
 
-_MEMORY_ACCOUNTS: list[Dict[str, Any]] = []
-_MEM_LOCK = threading.Lock()
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+GUEST_JSON_FILE = os.path.join(CURRENT_DIR, "guest_accounts.json")
+GUEST_TXT_FILE = os.path.join(CURRENT_DIR, "guest_accounts.txt")
+
+APP_ID = 100067
+CLIENT_SECRET = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
+REGISTER_ENDPOINT = "https://100067.connect.garena.com/api/v2/oauth/guest:register"
+TOKEN_ENDPOINT = "https://100067.connect.garena.com/oauth/guest/token/grant"
+
+CLIENT_AGENTS = [
+    "GarenaMSDK/4.0.42(KB2003 ;Android 13;en;HK;app 2.130.1 2019118332;)",
+    "GarenaMSDK/4.0.42(SM-G998B ;Android 14;en;IN;app 2.131.0 2019118527;)",
+    "GarenaMSDK/4.0.42(CPH2095 ;Android 12;en;ID;app 2.129.1 2019118142;)",
+    "GarenaMSDK/4.0.42(Redmi 2404ARN45A ;Android 13;en;IN;app 2.132.0 2019118721;)",
+]
+
+ALLOWED_REGIONS = {"BD", "IND"}
 
 
-def _store_in_memory(records: list[Dict[str, Any]]) -> None:
-    if not records:
-        return
-    with _MEM_LOCK:
-        existing_uids = {str(x.get("uid")) for x in _MEMORY_ACCOUNTS}
-        for rec in records:
-            uid = str(rec.get("uid", ""))
-            if uid and uid not in existing_uids:
-                _MEMORY_ACCOUNTS.append(rec)
-                existing_uids.add(uid)
+def build_password(region: str) -> str:
+    pool = string.ascii_uppercase + string.digits
+    p1 = "".join(random.choice(pool) for _ in range(5))
+    p2 = "".join(random.choice(pool) for _ in range(5))
+    return f"ZX_{region}_{p1}_{p2}"
 
 
-async def _extract_params(request: Request) -> Dict[str, Any]:
-    params: Dict[str, Any] = dict(request.query_params)
+def create_signature(body: str) -> str:
+    return hmac.new(
+        CLIENT_SECRET.encode("utf-8"),
+        body.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
-    content_type = (request.headers.get("content-type") or "").lower()
-    if "application/json" in content_type:
+
+def request_guest_uid(sess: requests.Session, password: str, agent: str) -> str:
+    payload = {
+        "app_id": APP_ID,
+        "client_type": 2,
+        "password": password,
+        "source": 2,
+    }
+    body = json.dumps(payload, separators=(",", ":"))
+    sig = create_signature(body)
+    headers = {
+        "User-Agent": agent,
+        "Accept": "application/json",
+        "Content-Type": "application/json; charset=utf-8",
+        "Connection": "Keep-Alive",
+        "Accept-Encoding": "gzip",
+        "Authorization": f"Signature {sig}",
+    }
+    res = sess.post(REGISTER_ENDPOINT, data=body, headers=headers, timeout=15)
+    res.raise_for_status()
+    data = res.json()
+    if (
+        data.get("code") != 0
+        or not isinstance(data.get("data"), dict)
+        or "uid" not in data["data"]
+    ):
+        raise RuntimeError(f"Register failed: {data}")
+    return str(data["data"]["uid"])
+
+
+def request_guest_auth(
+    sess: requests.Session, uid: str, password: str, agent: str
+) -> dict:
+    form = {
+        "uid": str(uid),
+        "password": password,
+        "response_type": "token",
+        "client_type": "2",
+        "client_secret": CLIENT_SECRET,
+        "client_id": str(APP_ID),
+    }
+    headers = {
+        "User-Agent": agent,
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+        "Connection": "Keep-Alive",
+    }
+    res = sess.post(TOKEN_ENDPOINT, data=form, headers=headers, timeout=20)
+    res.raise_for_status()
+    data = res.json()
+    return {
+        "open_id": str(data.get("open_id") or ""),
+        "access_token": str(data.get("access_token") or ""),
+    }
+
+
+def persist_account(entry: dict):
+    records = []
+    if os.path.exists(GUEST_JSON_FILE):
         try:
-            body = await request.json()
-            if isinstance(body, dict):
-                params.update(body)
+            with open(GUEST_JSON_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, list):
+                    records = loaded
         except Exception:
-            pass
-    elif "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
-        try:
-            form = await request.form()
-            for k, v in form.items():
-                params[k] = v
-        except Exception:
-            pass
+            records = []
 
-    return params
+    if not any(str(item.get("uid")) == str(entry["uid"]) for item in records):
+        records.append(entry)
+        with open(GUEST_JSON_FILE, "w", encoding="utf-8") as f:
+            json.dump(records, f, indent=2, ensure_ascii=False)
+
+    with open(GUEST_TXT_FILE, "a", encoding="utf-8") as tf:
+        tf.write(f"{entry['uid']}:{entry['password']}\n")
 
 
-def _normalize_inputs(raw: Dict[str, Any]) -> Dict[str, Any]:
-    count_val = (
-        raw.get("count")
-        or raw.get("nuonect")
-        or raw.get("num")
-        or raw.get("amount")
-        or 4
-    )
-    region_val = (
-        raw.get("region")
-        or raw.get("server")
-        or "BD"
-    )
-    prefix_val = (
-        raw.get("prefix")
-        or raw.get("name")
-        or "JXE"
-    )
-    active_raw = raw.get("active_mode", True)
+def generate_accounts(region: str, count: int) -> tuple[list, list]:
+    sess = requests.Session()
+    sess.verify = False
+    created = []
+    errors = []
 
     try:
-        count = max(1, min(int(count_val), 20))
-    except Exception:
-        count = 4
+        for idx in range(1, count + 1):
+            agent = random.choice(CLIENT_AGENTS)
+            password = build_password(region)
+            try:
+                uid = request_guest_uid(sess, password, agent)
+                auth = request_guest_auth(sess, uid, password, agent)
+                entry = {
+                    "uid": uid,
+                    "password": password,
+                    "region": region,
+                    "open_id": auth["open_id"],
+                    "access_token": auth["access_token"],
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                persist_account(entry)
+                created.append(entry)
+            except Exception as err:
+                errors.append({"index": idx, "error": str(err)})
 
-    region = str(region_val).strip().upper() or "BD"
-    prefix = str(prefix_val).strip() or "JXE"
+            if idx < count:
+                time.sleep(random.uniform(1.0, 1.6))
+    finally:
+        sess.close()
 
-    if isinstance(active_raw, bool):
-        active_mode = active_raw
-    else:
-        active_mode = str(active_raw).strip().lower() not in ("0", "false", "no", "non-active", "nonactive")
-
-    return {
-        "count": count,
-        "region": region,
-        "prefix": prefix,
-        "active_mode": active_mode,
-    }
-
-
-@app.get("/")
-def health_check():
-    return {
-        "status": "ok",
-        "service": "JXE Guest Generator API",
-        "time": now_str(),
-        "cached_accounts_count": len(_MEMORY_ACCOUNTS),
-    }
+    return created, errors
 
 
-@app.get("/accounts")
-def list_accounts():
-    with _MEM_LOCK:
-        return {
-            "count": len(_MEMORY_ACCOUNTS),
-            "accounts": _MEMORY_ACCOUNTS,
-        }
+def extract_params():
+    """يدعم Query Params أو JSON Body أو Form Data أو صيغة /gen&..."""
+    json_data = request.get_json(silent=True) or {}
 
+    raw_server = (
+        request.args.get("server")
+        or request.args.get("&server")
+        or request.form.get("server")
+        or json_data.get("server")
+        or "BD"
+    )
+    region = str(raw_server).strip().upper()
+    if region == "IN":
+        region = "IND"
 
-@app.api_route("/gen", methods=["POST", "GET"])
-@app.api_route("/gen{extra_path:path}", methods=["POST", "GET"])
-async def generate_endpoint(request: Request, extra_path: str = ""):
-    raw_params = await _extract_params(request)
-
-    if extra_path:
-        cleaned = extra_path.lstrip("&?")
-        for part in cleaned.split("&"):
-            if "=" in part:
-                k, v = part.split("=", 1)
-                raw_params.setdefault(k.strip(), v.strip())
-
-    cfg = _normalize_inputs(raw_params)
-    logs: list[str] = []
-
-    def _cb(msg: str):
-        logs.append(msg)
-
-    accounts = AccountGenerator.generate_batch(
-        count=cfg["count"],
-        region=cfg["region"],
-        prefix=cfg["prefix"],
-        active_mode=cfg["active_mode"],
-        callback=_cb,
+    raw_count = (
+        request.args.get("count")
+        or request.args.get("nuonect")
+        or request.args.get("&nuonect")
+        or request.form.get("count")
+        or request.form.get("nuonect")
+        or json_data.get("count")
+        or json_data.get("nuonect")
+        or "1"
     )
 
-    _store_in_memory(accounts)
+    try:
+        count = int(str(raw_count).strip())
+    except ValueError:
+        count = 0
 
-    return JSONResponse(
-        status_code=200,
-        content={
-            "success": len(accounts) > 0,
-            "requested": cfg,
-            "generated_count": len(accounts),
-            "accounts": accounts,
-            "logs": logs,
-        },
+    return region, count
+
+
+@app.route("/", methods=["GET"])
+def home():
+    return jsonify(
+        {
+            "status": "ok",
+            "endpoint": "/gen",
+            "methods": ["POST", "GET"],
+            "params": {"server": "BD | IND", "count": "integer (1..20)"},
+            "example": "/gen?count=1&server=BD",
+        }
+    )
+
+
+@app.route("/gen", methods=["POST", "GET"])
+@app.route("/gen&<path:extra>", methods=["POST", "GET"])
+def gen_endpoint(extra=None):
+    region, count = extract_params()
+
+    if region not in ALLOWED_REGIONS:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "Invalid server. Use BD or IND.",
+                    "received_server": region,
+                }
+            ),
+            400,
+        )
+
+    if count < 1 or count > 20:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "Invalid count. Provide an integer between 1 and 20.",
+                    "received_count": count,
+                }
+            ),
+            400,
+        )
+
+    t0 = time.time()
+    created, errors = generate_accounts(region=region, count=count)
+    elapsed = round(time.time() - t0, 2)
+
+    return jsonify(
+        {
+            "ok": len(created) > 0,
+            "region": region,
+            "requested": count,
+            "created_count": len(created),
+            "elapsed_seconds": elapsed,
+            "accounts": created,
+            "errors": errors,
+        }
     )
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    uvicorn.run("app:app", host="0.0.0.0", port=port)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
