@@ -41,6 +41,15 @@ def build_password(region: str) -> str:
     return f"ZX_{region}_{p1}_{p2}"
 
 
+def build_account_name(base_name: str, region: str, index: int, count: int) -> str:
+    cleaned = " ".join(base_name.strip().split())
+    if not cleaned:
+        return f"Account_{region}_{index}"
+    if count > 1:
+        return f"{cleaned} #{index}"
+    return cleaned
+
+
 def create_signature(body: str) -> str:
     return hmac.new(
         CLIENT_SECRET.encode("utf-8"),
@@ -121,10 +130,10 @@ def persist_account(entry: dict):
             json.dump(records, f, indent=2, ensure_ascii=False)
 
     with open(GUEST_TXT_FILE, "a", encoding="utf-8") as tf:
-        tf.write(f"{entry['uid']}:{entry['password']}\n")
+        tf.write(f"{entry['name']} | {entry['uid']}:{entry['password']}\n")
 
 
-def generate_accounts(region: str, count: int) -> tuple[list, list]:
+def generate_accounts(region: str, count: int, base_name: str = "") -> tuple[list, list]:
     sess = requests.Session()
     sess.verify = False
     created = []
@@ -134,10 +143,13 @@ def generate_accounts(region: str, count: int) -> tuple[list, list]:
         for idx in range(1, count + 1):
             agent = random.choice(CLIENT_AGENTS)
             password = build_password(region)
+            account_name = build_account_name(base_name, region, idx, count)
             try:
                 uid = request_guest_uid(sess, password, agent)
                 auth = request_guest_auth(sess, uid, password, agent)
                 entry = {
+                    "index": idx,
+                    "name": account_name,
                     "uid": uid,
                     "password": password,
                     "region": region,
@@ -148,7 +160,13 @@ def generate_accounts(region: str, count: int) -> tuple[list, list]:
                 persist_account(entry)
                 created.append(entry)
             except Exception as err:
-                errors.append({"index": idx, "error": str(err)})
+                errors.append(
+                    {
+                        "index": idx,
+                        "name": account_name,
+                        "error": str(err),
+                    }
+                )
 
             if idx < count:
                 time.sleep(random.uniform(1.0, 1.6))
@@ -159,7 +177,6 @@ def generate_accounts(region: str, count: int) -> tuple[list, list]:
 
 
 def extract_params():
-    """يدعم Query Params أو JSON Body أو Form Data أو صيغة /gen&..."""
     json_data = request.get_json(silent=True) or {}
 
     raw_server = (
@@ -189,7 +206,15 @@ def extract_params():
     except ValueError:
         count = 0
 
-    return region, count
+    raw_name = (
+        request.args.get("name")
+        or request.args.get("&name")
+        or request.form.get("name")
+        or json_data.get("name")
+        or ""
+    )
+
+    return region, count, str(raw_name).strip()
 
 
 @app.route("/", methods=["GET"])
@@ -199,8 +224,12 @@ def home():
             "status": "ok",
             "endpoint": "/gen",
             "methods": ["POST", "GET"],
-            "params": {"server": "BD | IND", "count": "integer (1..20)"},
-            "example": "/gen?count=1&server=BD",
+            "params": {
+                "server": "BD | IND",
+                "count": "integer (1..20)",
+                "name": "optional account label",
+            },
+            "example": "/gen?count=1&server=BD&name=Mahdi",
         }
     )
 
@@ -208,15 +237,15 @@ def home():
 @app.route("/gen", methods=["POST", "GET"])
 @app.route("/gen&<path:extra>", methods=["POST", "GET"])
 def gen_endpoint(extra=None):
-    region, count = extract_params()
+    region, count, base_name = extract_params()
 
     if region not in ALLOWED_REGIONS:
         return (
             jsonify(
                 {
-                    "ok": False,
-                    "error": "Invalid server. Use BD or IND.",
-                    "received_server": region,
+                    "status": "error",
+                    "message": "Invalid server. Use BD or IND.",
+                    "server": region,
                 }
             ),
             400,
@@ -226,26 +255,46 @@ def gen_endpoint(extra=None):
         return (
             jsonify(
                 {
-                    "ok": False,
-                    "error": "Invalid count. Provide an integer between 1 and 20.",
-                    "received_count": count,
+                    "status": "error",
+                    "message": "Invalid count. Provide an integer between 1 and 20.",
+                    "count": count,
                 }
             ),
             400,
         )
 
     t0 = time.time()
-    created, errors = generate_accounts(region=region, count=count)
+    created, errors = generate_accounts(
+        region=region, count=count, base_name=base_name
+    )
     elapsed = round(time.time() - t0, 2)
+
+    formatted_accounts = [
+        {
+            "number": item["index"],
+            "name": item["name"],
+            "uid": item["uid"],
+            "password": item["password"],
+            "region": item["region"],
+            "open_id": item["open_id"],
+            "access_token": item["access_token"],
+            "created_at": item["created_at"],
+        }
+        for item in created
+    ]
 
     return jsonify(
         {
-            "ok": len(created) > 0,
-            "region": region,
-            "requested": count,
-            "created_count": len(created),
-            "elapsed_seconds": elapsed,
-            "accounts": created,
+            "status": "success" if len(formatted_accounts) > 0 else "failed",
+            "summary": {
+                "name": base_name or "Default",
+                "server": region,
+                "requested": count,
+                "created": len(formatted_accounts),
+                "failed": len(errors),
+                "elapsed_seconds": elapsed,
+            },
+            "accounts": formatted_accounts,
             "errors": errors,
         }
     )
