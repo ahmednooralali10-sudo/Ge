@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 import os
 import threading
-from typing import Optional, Dict, Any
+from typing import Dict, Any
 
-from fastapi import FastAPI, Request, Query
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+import uvicorn
 
-# استيراد منطق التوليد من ملف المولد الأساسي
-# ضع الكود الأصلي في ملف اسمـه generator_core.py بجانب app.py
 from generator_core import AccountGenerator, now_str
 
 app = FastAPI(
@@ -16,7 +15,6 @@ app = FastAPI(
     description="Render-ready API for generating guest accounts via POST."
 )
 
-# ذاكرة مؤقتة في الرام أثناء تشغيل الخدمة (لأن ملفات Render المؤقتة قد تُمسح عند إعادة التشغيل)
 _MEMORY_ACCOUNTS: list[Dict[str, Any]] = []
 _MEM_LOCK = threading.Lock()
 
@@ -34,13 +32,6 @@ def _store_in_memory(records: list[Dict[str, Any]]) -> None:
 
 
 async def _extract_params(request: Request) -> Dict[str, Any]:
-    """
-    يجمع المعاملات سواء أُرسلت كـ Query String أو JSON Body أو Form Data
-    ليدعم صيغ مثل:
-    POST /gen&nuonect=4&server=BD&name=JXE
-    أو
-    POST /gen?count=4&region=BD&prefix=JXE
-    """
     params: Dict[str, Any] = dict(request.query_params)
 
     content_type = (request.headers.get("content-type") or "").lower()
@@ -63,7 +54,6 @@ async def _extract_params(request: Request) -> Dict[str, Any]:
 
 
 def _normalize_inputs(raw: Dict[str, Any]) -> Dict[str, Any]:
-    # دعم الأسماء التي ذكرتها والأسماء القياسية
     count_val = (
         raw.get("count")
         or raw.get("nuonect")
@@ -84,7 +74,7 @@ def _normalize_inputs(raw: Dict[str, Any]) -> Dict[str, Any]:
     active_raw = raw.get("active_mode", True)
 
     try:
-        count = max(1, min(int(count_val), 20))  # سقف أمان 20 حساب في الطلب الواحد على Render
+        count = max(1, min(int(count_val), 20))
     except Exception:
         count = 4
 
@@ -128,8 +118,6 @@ def list_accounts():
 async def generate_endpoint(request: Request, extra_path: str = ""):
     raw_params = await _extract_params(request)
 
-    # إذا كتب المرسل المسار بالشكل: /gen&nuonect=4&server=BD&name=JXE
-    # فـ extra_path قد يحتوي على &nuonect=4&server=BD&name=JXE
     if extra_path:
         cleaned = extra_path.lstrip("&?")
         for part in cleaned.split("&"):
@@ -163,3 +151,8 @@ async def generate_endpoint(request: Request, extra_path: str = ""):
             "logs": logs,
         },
     )
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    uvicorn.run("app:app", host="0.0.0.0", port=port)
